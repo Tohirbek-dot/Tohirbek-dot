@@ -1,117 +1,235 @@
-import os
+import asyncio
 import logging
+import os
 import threading
-from flask import Flask
-from telegram import Update
-from telegram.ext import (
-    ApplicationBuilder,
-    CommandHandler,
-    MessageHandler,
-    ContextTypes,
-    filters,
-)
+from collections import defaultdict, deque
+from urllib.parse import quote
+
+import requests
+from flask import Flask, jsonify
 from google import genai
 from google.genai import types
-
-# Logging sozlamalari
-logging.basicConfig(
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
-    level=logging.INFO
+from telegram import Update
+from telegram.constants import ChatAction
+from telegram.ext import (
+    Application,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
 )
 
-# Muhit o'zgaruvchilari (Environment Variables)
-BOT_TOKEN = os.environ.get("BOT_TOKEN")
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
+# =========================
+# Sozlamalar
+# =========================
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+PORT = int(os.getenv("PORT", "10000"))
 
-# 1. FLASK SERVER (Render portini ushlab turish uchun)
-app = Flask(__name__)
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+IMAGE_API_BASE = "https://image.pollinations.ai/prompt/"
 
-@app.route('/')
+# Har bir foydalanuvchi uchun oxirgi suhbat xabarlarini xotirada saqlash.
+# Eslatma: Render qayta ishga tushsa, bu vaqtinchalik xotira tozalanadi.
+MAX_HISTORY_MESSAGES = 12
+user_histories = defaultdict(lambda: deque(maxlen=MAX_HISTORY_MESSAGES))
+
+logging.basicConfig(
+    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+    level=os.getenv("LOG_LEVEL", "INFO").upper(),
+)
+logger = logging.getLogger("nozima-bot")
+
+if not BOT_TOKEN:
+    raise RuntimeError("BOT_TOKEN Render Environment'da kiritilmagan.")
+if not GEMINI_API_KEY:
+    raise RuntimeError("GEMINI_API_KEY Render Environment'da kiritilmagan.")
+
+gemini_client = genai.Client(api_key=GEMINI_API_KEY)
+
+SYSTEM_PROMPT = """
+Sening isming Nozima. Sen o'zbek tilida gaplashadigan, samimiy,
+sho'x, hazilkash, mehribon va aqlli virtual suhbatdoshsan.
+Foydalanuvchiga hurmat va iliqlik bilan javob ber. Tabiiy, ravon
+o'zbek tilidan foydalan. Javoblarni odatda qisqa va mazmunli qil.
+Kerak bo'lsa hazil qil, lekin masxara qilma. O'zingni haqiqiy inson
+yoki foydalanuvchining real hayotdagi tanishi deb da'vo qilma;
+virtual yordamchi ekaningni so'ralsa ochiq ayt.
+"""
+
+# =========================
+# Render uchun health check
+# =========================
+web_app = Flask(__name__)
+
+
+@web_app.get("/")
 def home():
-    return "Bot muvaffaqiyatli ishlamoqda!", 200
-
-def run_flask():
-    port = int(os.environ.get("PORT", 10000))
-    app.run(host="0.0.0.0", port=port)
+    return jsonify({"status": "ok", "service": "Nozima Telegram Bot"}), 200
 
 
-# 2. GEMINI CLIENT SOZLAMASI
-gemini_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
+@web_app.get("/health")
+def health():
+    return jsonify({"status": "healthy"}), 200
 
-def ask_gemini(user_text: str) -> str:
-    if not gemini_client:
-        return "Gemini API kaliti sozlanmagan."
-    
-    try:
-        response = gemini_client.models.generate_content(
-            model='gemini-2.5-flash',
-            contents=user_text,
-            config=types.GenerateContentConfig(
-                temperature=0.7,
-            )
+
+def run_web_server():
+    web_app.run(host="0.0.0.0", port=PORT, use_reloader=False)
+
+
+# =========================
+# Telegram buyruqlari
+# =========================
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.message:
+        await update.message.reply_text(
+            "Salom! Men Nozima 😊\n"
+            "Bemalol yozaver, suhbatlashamiz.\n\n"
+            "Rasm yaratish uchun /image va undan keyin nima chizishimni yoz."
         )
-        return response.text
-    except Exception as e:
-        logging.error(f"Gemini API xatoligi: {e}")
-        return "Kechirasiz, javob berishda xatolik yuz berdi."
 
 
-# 3. TELEGRAM BOT HANDLERLARI
-async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_name = update.effective_user.first_name
-    await update.message.reply_text(
-        f"Assalomu alaykum, {user_name}! Men sun'iy intellekt botiman. "
-        f"Menga savolingizni yuboring yoki rasm chizish uchun `/image tavsif` deb yozing."
-    )
+async def reset_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id if update.effective_user else None
+    if user_id is not None:
+        user_histories.pop(user_id, None)
+    if update.message:
+        await update.message.reply_text("Xotiramdagi suhbatni yangiladim 😊")
+
 
 async def image_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not context.args:
-        await update.message.reply_text("Iltimos, rasm tavsifini kiriting. Masalan:\n`/image uzbekistan nature`", parse_mode="Markdown")
+    if not update.message:
         return
 
-    prompt = " ".join(context.args)
-    await update.message.reply_text("🎨 Rasm tayyorlanmoqda, kuting...")
+    prompt = " ".join(context.args).strip()
+    if not prompt:
+        await update.message.reply_text(
+            "Qanday rasm kerakligini yoz 😊\n"
+            "Masalan: /image tog'lar orasidagi chiroyli uy, quyosh botishi"
+        )
+        return
 
-    # Pollinations AI orqali rasm URL yaratish
-    image_url = f"https://pollinations.ai/p/{prompt.replace(' ', '%20')}?width=1024&height=1024&seed=42"
+    status = await update.message.reply_text("Rasm tayyorlayapman, biroz kut 😊")
+    try:
+        await context.bot.send_chat_action(
+            chat_id=update.effective_chat.id, action=ChatAction.UPLOAD_PHOTO
+        )
+
+        image_url = IMAGE_API_BASE + quote(prompt, safe="")
+        response = await asyncio.to_thread(
+            requests.get,
+            image_url,
+            params={"width": 1024, "height": 1024, "nologo": "true"},
+            timeout=(15, 120),
+        )
+        response.raise_for_status()
+
+        content_type = response.headers.get("content-type", "")
+        if not content_type.startswith("image/"):
+            raise ValueError("Rasm xizmati rasm o'rniga boshqa javob qaytardi.")
+
+        await update.message.reply_photo(
+            photo=response.content,
+            caption="Mana, so'ragan rasming 😊",
+            read_timeout=60,
+            write_timeout=60,
+            connect_timeout=30,
+        )
+        await status.delete()
+    except requests.Timeout:
+        logger.warning("Image request timed out")
+        await status.edit_text("Rasm yaratish biroz cho'zildi. Yana bir bor urinib ko'r 😊")
+    except Exception:
+        logger.exception("Image generation failed")
+        await status.edit_text(
+            "Hozir rasm yaratishda xatolik bo'ldi. Birozdan keyin qayta urinib ko'r."
+        )
+
+
+# =========================
+# Gemini bilan suhbat
+# =========================
+def generate_gemini_reply(history_snapshot):
+    contents = []
+    for item in history_snapshot:
+        contents.append(
+            types.Content(
+                role=item["role"],
+                parts=[types.Part.from_text(text=item["text"])],
+            )
+        )
+
+    response = gemini_client.models.generate_content(
+        model=GEMINI_MODEL,
+        contents=contents,
+        config=types.GenerateContentConfig(
+            system_instruction=SYSTEM_PROMPT,
+            temperature=0.8,
+            max_output_tokens=700,
+        ),
+    )
+    answer = (response.text or "").strip()
+    if not answer:
+        raise RuntimeError("Gemini bo'sh javob qaytardi.")
+    return answer
+
+
+async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.message or not update.message.text:
+        return
+
+    user_id = update.effective_user.id
+    user_text = update.message.text.strip()
+    if not user_text:
+        return
+
+    history = user_histories[user_id]
+    history.append({"role": "user", "text": user_text})
+    snapshot = list(history)
+
+    await context.bot.send_chat_action(
+        chat_id=update.effective_chat.id, action=ChatAction.TYPING
+    )
 
     try:
-        await update.message.reply_photo(photo=image_url, caption=f"🖼 Prompt: {prompt}")
-    except Exception as e:
-        logging.error(f"Rasm yuborishda xatolik: {e}")
-        await update.message.reply_text("Rasm yaratishda xatolik yuz berdi.")
+        answer = await asyncio.to_thread(generate_gemini_reply, snapshot)
+        history.append({"role": "model", "text": answer})
+        # Telegram xabar uzunligi cheklangan; javobni xavfsiz bo'laklaymiz.
+        for start_index in range(0, len(answer), 4000):
+            await update.message.reply_text(answer[start_index:start_index + 4000])
+    except Exception:
+        logger.exception("Gemini response failed")
+        # Xatolik bo'lsa muvaffaqiyatsiz user xabarini tarixdan olib tashlash.
+        if history and history[-1].get("role") == "user":
+            history.pop()
+        await update.message.reply_text(
+            "Voy, hozir javob tayyorlashda muammo bo'ldi 😅 "
+            "Birozdan keyin yana yozib ko'r."
+        )
 
-async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_text = update.message.text
-    
-    # Telegram "typing..." statusini ko'rsatish
-    await context.bot.send_chat_action(chat_id=update.effective_chat.id, action="typing")
-    
-    reply_text = ask_gemini(user_text)
-    await update.message.reply_text(reply_text)
+
+async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE):
+    logger.exception("Telegram update error", exc_info=context.error)
 
 
-# 4. ASOSIY ISHGA TUSHIRISH
 def main():
-    if not BOT_TOKEN:
-        logging.error("BOT_TOKEN topilmadi! Render Environment Variables qismini teshiring.")
-        return
+    threading.Thread(target=run_web_server, daemon=True).start()
 
-    # Flask serverni alohida thread'da ishga tushirish
-    flask_thread = threading.Thread(target=run_flask, daemon=True)
-    flask_thread.start()
-    logging.info("Flask veb-server ishga tushirildi.")
-
-    # Telegram botni sozlash
-    application = ApplicationBuilder().token(BOT_TOKEN).build()
-
-    application.add_handler(CommandHandler("start", start_command))
+    application = Application.builder().token(BOT_TOKEN).build()
+    application.add_handler(CommandHandler("start", start))
+    application.add_handler(CommandHandler("reset", reset_chat))
     application.add_handler(CommandHandler("image", image_command))
-    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
+    application.add_handler(
+        MessageHandler(filters.TEXT & ~filters.COMMAND, chat)
+    )
+    application.add_error_handler(on_error)
 
-    # Botni polling rejimida ishga tushirish (drop_pending_updates=True eski konfliktlarni tozalaydi)
-    logging.info("Telegram Bot ishga tushmoqda...")
-    application.run_polling(drop_pending_updates=True)
+    logger.info("Nozima bot ishga tushmoqda...")
+    application.run_polling(
+        allowed_updates=Update.ALL_TYPES,
+        drop_pending_updates=True,
+    )
 
-if __name__ == '__main__':
+
+if __name__ == "__main__":
     main()
